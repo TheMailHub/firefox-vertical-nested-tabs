@@ -11,11 +11,12 @@
  * keyboard navigation and drag indices agree with what is on screen. Parent
  * links and collapsed state persist through SessionStore custom tab values.
  *
- * Verified against Firefox 156 (release). Internal names it relies on:
+ * Verified against Firefox 162 (release). Internal names it relies on:
  *   gBrowser.tabContainer.verticalMode / [orient] / [expanded]
- *   window.TabDragAndDrop (handle_dragstart/dragover/drop/dragend,
+ *   tabContainer.tabDragAndDrop (handle_dragstart/dragover/drop/dragend,
  *     _triggerDragOverGrouping, _getDragTarget, _resetGroupTarget)
  *   gBrowser.addTab / removeTab / removeTabs / moveTabsAfter / addTrustedTab
+ *   removeTab's `inMultiselection` option (tab._closedInMultiselection in 156)
  *   gBrowser.tabContainer._invalidateCachedTabs / _invalidateCachedVisibleTabs
  *   SessionStore custom tab values, TabContextMenu, gContextMenu
  */
@@ -138,6 +139,7 @@
     busy: 0, // > 0 while we move tabs ourselves
     inDrop: false, // native drop handler running
     closingSubtree: null, // Set of tabs being closed as one subtree
+    closingCalls: 0, // > 0 while removeTabs() is closing such a subtree
     adoptingOut: null, // Set of descendants following a parent to another window
     pendingParent: null, // parent for the very next TabOpen we cause
     placing: false, // Firefox is choosing where a new tab goes (see addTabWrapper)
@@ -309,15 +311,25 @@
         setParentRaw(tab, null);
       }
     }
-    if (state.closingSubtree) {
-      for (const t of [...state.closingSubtree]) {
-        if (!t.isConnected || (!t.closing && !t._closedInMultiselection)) {
-          state.closingSubtree.delete(t);
-        }
+    pruneClosingSubtree();
+  }
+
+  /**
+   * Forget tabs that are gone or whose close was cancelled. While removeTabs()
+   * runs, a tab that is not closing yet may still be waiting for its page's
+   * beforeunload handler, so it stays in the set.
+   */
+  function pruneClosingSubtree() {
+    if (!state.closingSubtree) {
+      return;
+    }
+    for (const t of [...state.closingSubtree]) {
+      if (!t.isConnected || (!t.closing && !state.closingCalls)) {
+        state.closingSubtree.delete(t);
       }
-      if (!state.closingSubtree.size) {
-        state.closingSubtree = null;
-      }
+    }
+    if (!state.closingSubtree.size) {
+      state.closingSubtree = null;
     }
   }
 
@@ -488,6 +500,9 @@
     let visibilityChanged = false;
     for (const tab of gBrowser.tabs) {
       const s = renderState?.get(tab);
+      if (!s && state.active && tab.closing) {
+        continue; // keeps its indent while Firefox animates it away
+      }
       if (!s) {
         if (clearTabAttributes(tab)) {
           visibilityChanged = true;
@@ -1018,6 +1033,8 @@
 
   // Closing a collapsed parent closes its whole subtree in one bulk operation,
   // so Firefox's own "Reopen Closed Tabs (N)" brings the subtree back.
+  // removeTabs() calls removeTab() for each tab; those calls must go straight
+  // to Firefox, both for our own subtree and for the user's multi-selection.
   const origRemoveTab = gBrowser.removeTab;
   function removeTabWrapper(tab, options = {}) {
     try {
@@ -1025,6 +1042,8 @@
         state.active &&
         isTab(tab) &&
         eligible(tab) &&
+        !state.closingSubtree?.has(tab) &&
+        !options.inMultiselection &&
         !tab._closedInMultiselection &&
         state.collapsed.has(tab)
       ) {
@@ -1034,13 +1053,20 @@
           // interleave siblings; remember the subtree order to restore it.
           subtree.forEach((t, i) => setVal(t, K_POS, String(i)));
           state.closingSubtree = new Set([...(state.closingSubtree || []), ...subtree]);
-          return this.removeTabs(subtree, {
-            animate: false,
-            suppressWarnAboutClosingWindow: true,
-            skipPermitUnload: options.skipPermitUnload,
-            skipSessionStore: options.skipSessionStore,
-            metricsContext: options.metricsContext,
-          });
+          state.closingCalls++;
+          try {
+            return this.removeTabs(subtree, {
+              animate: false,
+              suppressWarnAboutClosingWindow: true,
+              skipPermitUnload: options.skipPermitUnload,
+              skipSessionStore: options.skipSessionStore,
+              metricsContext: options.metricsContext,
+            });
+          } finally {
+            state.closingCalls--;
+            // Tabs whose close the user cancelled must be closable again.
+            pruneClosingSubtree();
+          }
         }
       }
     } catch (e) {
@@ -1581,9 +1607,11 @@
 
   const CSS = `
 #tabbrowser-tabs[orient="vertical"] {
-  /* Collapsed subtrees hide the same way collapsed tab groups do. */
+  /* Collapsed subtrees hide the same way collapsed tab groups do. Firefox 162
+     sets \`display\` on vertical tabs with a more specific selector, so this
+     must not depend on specificity. */
   .tabbrowser-tab[nested-hidden] {
-    display: none;
+    display: none !important;
   }
 
   &[expanded] {

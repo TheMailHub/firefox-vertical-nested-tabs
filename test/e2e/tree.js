@@ -103,10 +103,12 @@ module.exports = async m => {
   d = await m.exec(PRELUDE + `
     gB.selectedTab = byLabel("C");
     V.setCollapsed(byLabel("A"), true);
-    return { d: dump(), selected: gB.selectedTab.label, visible: gB.visibleTabs.filter(t => !isInitial(t)).map(t => t.label) };
+    const heights = Object.fromEntries(["A", "A1", "B", "C", "D"].map(l => [l, byLabel(l).getBoundingClientRect().height]));
+    return { d: dump(), selected: gB.selectedTab.label, visible: gB.visibleTabs.filter(t => !isInitial(t)).map(t => t.label), heights };
   `);
   check("collapse: selected moved to A", d.selected === "A", d.selected);
   check("collapse: descendants hidden", ["A1", "B", "C"].every(l => { const x = d.d.find(y => y.l === l); return x.hid && x.vis === false; }), d.d);
+  check("collapse: hidden tabs take no space on screen", ["A1", "B", "C"].every(l => d.heights[l] === 0) && ["A", "D"].every(l => d.heights[l] > 0), d.heights);
   check("collapse: visibleTabs excludes hidden", JSON.stringify(d.visible) === JSON.stringify(["A", "D"]), d.visible);
   check("collapse: A marked collapsed", d.d.find(x => x.l === "A").col, d.d);
   const badge = await m.execAsync(PRELUDE + `
